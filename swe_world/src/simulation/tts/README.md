@@ -72,6 +72,39 @@ Outputs:
 
 ---
 
+## 5. Audit Candidate Ranking
+
+To measure whether simulated rewards rank candidates with better real test
+outcomes, analyze the scored candidate files before or alongside TTS selection:
+
+```bash
+python analyze_tts_ranking.py run1_sim_reward_multi_score.jsonl \
+  run2_sim_reward_multi_score.jsonl \
+  --output-json tts_ranking_summary.json
+```
+
+Each scored candidate must include an `instance_id` and a binary
+`real_reward` or `eval_reward` from real evaluation. Candidates without a
+`simulated_reward_avg` are counted as unscored and excluded from ranking.
+Missing or non-binary real labels are errors, not failures.
+
+The report includes the tie-averaged top-score success rate, the expected
+random-candidate baseline, the candidate-pool oracle ceiling, regret, and
+within-instance pairwise ranking accuracy. The oracle is computed over scored
+candidates only; exact top-score ties contribute their mean real reward. A
+task-level paired bootstrap interval is reported for the top-score minus
+random success-rate difference. This tests ranking quality and candidate
+coverage; it does not establish that the simulated score is calibrated as a
+probability.
+
+Run the dependency-free tests from this directory:
+
+```bash
+python -m unittest test_analyze_tts_ranking.py
+```
+
+---
+
 Conceptually:
 
 Issue → {Trajectory₁ ... Trajectoryₖ}
