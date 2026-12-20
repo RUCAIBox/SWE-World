@@ -234,7 +234,6 @@ def main():
             item["sim_bad_runs"] = bad_runs
             item["sim_total_runs"] = num_scores
 
-            ）
             item["simulated_reward_last"] = valid_runs[-1]["simulated_reward"]
             item["sim_test_report_last"] = valid_runs[-1]["sim_test_report"]
             item["sim_response_content_last"] = valid_runs[-1]["sim_response_content"]
