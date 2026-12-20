@@ -3,7 +3,7 @@
 
 import os
 import json
-import time
+import math
 import argparse
 from typing import Any, Dict, List, Tuple, Optional
 
@@ -13,6 +13,7 @@ import threading
 
 from r2egym.agenthub.agent.simulator import SimulatorAgent
 from r2egym.agenthub.utils.log import get_logger
+from swr_vote_budget import VoteBatch, collect_votes
 
 
 # =========================
@@ -30,6 +31,8 @@ TOKENIZER_PATH = None
 
 SLEEP_BETWEEN_CALLS_SEC = 0.0
 NUM_SCORES_DEFAULT = 3
+CANDIDATE_BUDGET_SECONDS: float | None = None
+VOTE_TIMEOUT_SECONDS: float | None = None
 
 
 # =========================
@@ -112,15 +115,11 @@ def get_thread_agent() -> SimulatorAgent:
     return agent
 
 
-# =========================
-# 过滤无效模拟
-# =========================
-def is_bad_simulation(sim_response_content: Optional[str]) -> bool:
-    if not sim_response_content:
-        return True
-    if ("ERROR11111111" in sim_response_content) or ("Combined test-report & reward LLM failed" in sim_response_content):
-        return True
-    return False
+def positive_seconds(value: str) -> float:
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("duration must be finite and positive")
+    return seconds
 
 
 # =========================
@@ -133,6 +132,8 @@ def main():
     logger.info(f"Config Path: {SIMULATOR_CONFIG_PATH}")
     logger.info(f"Tokenizer Path: {TOKENIZER_PATH}")
     logger.info(f"NUM_SCORES_DEFAULT: {NUM_SCORES_DEFAULT}")
+    logger.info(f"Candidate budget (seconds): {CANDIDATE_BUDGET_SECONDS}")
+    logger.info(f"Vote timeout (seconds): {VOTE_TIMEOUT_SECONDS}")
 
     data = load_json_or_jsonl(INPUT_JSON_PATH)
     logger.info(f"Loaded {len(data)} records from: {INPUT_JSON_PATH}")
@@ -161,18 +162,11 @@ def main():
     context_failed = 0     # 该 context 所有 runs 都无效 or worker异常
     total_bad_runs = 0     # 所有样本累计被过滤的 run 数
     total_valid_runs = 0   # 所有样本累计有效 run 数
+    budget_exhausted_contexts = 0
 
     with open(OUTPUT_JSONL_PATH, "a", encoding="utf-8") as wf:
 
-        def worker(i: int, item: Dict[str, Any]) -> Tuple[int, Optional[Dict[str, Any]], int, int, int]:
-            """
-            返回：
-              - i
-              - updated_item（成功则可写入，否则 None）
-              - ctx_fail_flag（1=失败，不写入；0=成功写入）
-              - bad_runs（该条样本过滤的 run 数）
-              - valid_runs（该条样本有效 run 数）
-            """
+        def worker(i: int, item: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], VoteBatch]:
             context = item.get("context")
             if context is None:
                 raise KeyError(f"Record {i} missing key: context")
@@ -187,41 +181,19 @@ def main():
                 num_scores = NUM_SCORES_DEFAULT
 
             agent = get_thread_agent()
-
-            valid_runs: List[Dict[str, Any]] = []
-            bad_runs = 0
-
-            for _ in range(num_scores):
-                try:
-                    sim_test_report, sim_reward, sim_response_content = agent.get_simulated_test_report_and_reward(context)
-                except Exception as e:
-                    sim_test_report = ""
-                    sim_reward = 0
-                    sim_response_content = f"ERROR11111111: {type(e).__name__}: {e}"
-
-                if is_bad_simulation(sim_response_content):
-                    bad_runs += 1
-                    continue
-
-                # reward 强制转 float（你后面要 avg）
-                try:
-                    sim_reward_f = float(sim_reward)
-                except Exception:
-                    bad_runs += 1
-                    continue
-
-                valid_runs.append({
-                    "simulated_reward": sim_reward_f,
-                    "sim_test_report": sim_test_report,
-                    "sim_response_content": sim_response_content,
-                })
-
-                if SLEEP_BETWEEN_CALLS_SEC > 0:
-                    time.sleep(SLEEP_BETWEEN_CALLS_SEC)
-
-            if len(valid_runs) == 0:
-                # 全部无效：不写入
-                return i, None, 1, bad_runs, 0
+            batch = collect_votes(
+                lambda timeout: agent.get_simulated_test_report_and_reward(
+                    context, timeout=timeout
+                ),
+                num_scores,
+                budget_seconds=CANDIDATE_BUDGET_SECONDS,
+                vote_timeout_seconds=VOTE_TIMEOUT_SECONDS,
+                pause_seconds=SLEEP_BETWEEN_CALLS_SEC,
+            )
+            valid_runs = batch.votes
+            if not valid_runs:
+                logger.warning(f"No valid SWR votes for {get_instance_id(item)}")
+                return None, batch
 
             rewards = [r["simulated_reward"] for r in valid_runs]
             avg_score = sum(rewards) / float(len(rewards))
@@ -231,22 +203,24 @@ def main():
             item["simulated_reward_runs"] = valid_runs
             item["simulated_reward_avg"] = avg_score
             item["sim_valid_runs"] = len(valid_runs)
-            item["sim_bad_runs"] = bad_runs
+            item["sim_bad_runs"] = batch.bad
             item["sim_total_runs"] = num_scores
+            item["sim_attempted_runs"] = batch.attempted
+            item["sim_elapsed_seconds"] = batch.elapsed
+            item["sim_budget_exhausted"] = batch.budget_exhausted
 
-            ）
             item["simulated_reward_last"] = valid_runs[-1]["simulated_reward"]
             item["sim_test_report_last"] = valid_runs[-1]["sim_test_report"]
             item["sim_response_content_last"] = valid_runs[-1]["sim_response_content"]
 
-            return i, item, 0, bad_runs, len(valid_runs)
+            return item, batch
 
         with ThreadPoolExecutor(max_workers=NUM_WORKERS) as ex:
             futures = [ex.submit(worker, i, item) for (i, item) in tasks]
 
             for fut in tqdm(as_completed(futures), total=len(futures), desc="Simulating reward (multi-score)"):
                 try:
-                    i, updated_item, ctx_fail_flag, bad_runs, valid_runs = fut.result()
+                    updated_item, batch = fut.result()
                 except Exception as e:
                     with err_lock:
                         context_failed += 1
@@ -254,10 +228,11 @@ def main():
                     continue
 
                 with err_lock:
-                    total_bad_runs += int(bad_runs)
-                    total_valid_runs += int(valid_runs)
+                    total_bad_runs += batch.bad
+                    total_valid_runs += len(batch.votes)
+                    budget_exhausted_contexts += int(batch.budget_exhausted)
 
-                if ctx_fail_flag == 1 or updated_item is None:
+                if updated_item is None:
                     with err_lock:
                         context_failed += 1
                     continue
@@ -270,6 +245,7 @@ def main():
     logger.info(f"context_failed (no valid run / exception): {context_failed}")
     logger.info(f"total_valid_runs: {total_valid_runs}")
     logger.info(f"total_bad_runs(filtered): {total_bad_runs}")
+    logger.info(f"budget_exhausted_contexts: {budget_exhausted_contexts}")
     logger.info(f"Saved JSONL to: {OUTPUT_JSONL_PATH}")
 
 
@@ -287,6 +263,14 @@ if __name__ == "__main__":
 
     # ✅ 多次打分次数（默认 3），也可被 item['num_scores'] 覆盖
     parser.add_argument("--num_scores", type=int, default=3, help="Number of simulated reward scorings per context (default: 3)")
+    parser.add_argument(
+        "--candidate-budget-seconds", type=positive_seconds,
+        help="Optional elapsed-time budget for collecting votes per candidate",
+    )
+    parser.add_argument(
+        "--vote-timeout-seconds", type=positive_seconds,
+        help="Optional per-vote transport timeout (at most the remaining candidate budget)",
+    )
 
     args = parser.parse_args()
 
@@ -298,6 +282,8 @@ if __name__ == "__main__":
     SLEEP_BETWEEN_CALLS_SEC = args.sleep
     SKIP_ALREADY_DONE = not args.overwrite
     NUM_SCORES_DEFAULT = args.num_scores
+    CANDIDATE_BUDGET_SECONDS = args.candidate_budget_seconds
+    VOTE_TIMEOUT_SECONDS = args.vote_timeout_seconds
 
     if args.output_path:
         OUTPUT_JSONL_PATH = args.output_path

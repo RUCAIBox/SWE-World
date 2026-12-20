@@ -538,7 +538,9 @@ Based on the summary, determine the final reward. Provide your answer in the req
                 time.sleep(1)
 
 
-    def get_simulated_test_report_and_reward(self, context: Dict[str, Any]) -> Tuple[str, int, str]:
+    def get_simulated_test_report_and_reward(
+        self, context: Dict[str, Any], *, timeout: float | None = None
+    ) -> Tuple[str, int, str]:
         system_prompt = """You are an expert software engineering test runner and evaluator.
 Your task is to simulate running a Python test command inside a code repository, and then:
 1. A reasoning section enclosed within `<think>` and `</think>` tags that contains your full internal reasoning process.
@@ -692,7 +694,7 @@ Your answer must include a `<think>...</think>` block containing your full reaso
                     temperature=0.7,
                     # response_format={"type": "json_object"},
                     api_key=current_api_key,
-                    timeout=1200, # yuanben是900
+                    timeout=1200 if timeout is None else min(1200, timeout),
                     num_retries=0
                 )
 
