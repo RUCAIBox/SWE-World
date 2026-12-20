@@ -161,9 +161,6 @@ def analyze_records(
             }
         )
 
-    if not per_instance:
-        raise ValueError("no scored candidates found")
-
     differences = [
         row["top_score_expected_reward"] - row["random_expected_reward"]
         for row in per_instance
@@ -171,6 +168,10 @@ def analyze_records(
     scored_candidates = sum(row["candidate_count"] for row in per_instance)
     scored_instances = len(per_instance)
     total_instances = len(buckets)
+    top_successes = sum(row["top_score_expected_reward"] for row in per_instance)
+
+    def scored_mean(key: str) -> float | None:
+        return mean(row[key] for row in per_instance) if per_instance else None
 
     return {
         "total_records": total_records,
@@ -179,25 +180,24 @@ def analyze_records(
         "unscored_instances": total_instances - scored_instances,
         "scored_candidates": scored_candidates,
         "unscored_candidates": unscored_candidates,
-        "mean_scored_candidates_per_instance": mean(
-            row["candidate_count"] for row in per_instance
+        "instance_score_coverage": scored_instances / total_instances,
+        "candidate_score_coverage": scored_candidates / total_records,
+        "mean_scored_candidates_per_instance": scored_mean("candidate_count"),
+        "top_score_expected_success_rate": scored_mean("top_score_expected_reward"),
+        "top_score_expected_success_rate_all_instances": top_successes / total_instances,
+        "random_expected_success_rate": scored_mean("random_expected_reward"),
+        "candidate_pool_oracle_success_rate": scored_mean("oracle_reward"),
+        "mean_oracle_regret": scored_mean("regret"),
+        "top_score_minus_random_success_rate": mean(differences) if differences else None,
+        "top_score_minus_random_bootstrap_95_ci": (
+            _bootstrap_mean_interval(differences, bootstrap_samples, seed)
+            if differences
+            else None
         ),
-        "top_score_expected_success_rate": mean(
-            row["top_score_expected_reward"] for row in per_instance
-        ),
-        "random_expected_success_rate": mean(
-            row["random_expected_reward"] for row in per_instance
-        ),
-        "candidate_pool_oracle_success_rate": mean(
-            row["oracle_reward"] for row in per_instance
-        ),
-        "mean_oracle_regret": mean(row["regret"] for row in per_instance),
-        "top_score_minus_random_success_rate": mean(differences),
-        "top_score_minus_random_bootstrap_95_ci": _bootstrap_mean_interval(
-            differences, bootstrap_samples, seed
-        ),
-        "top_score_tie_instance_rate": mean(
-            row["top_score_tie_count"] > 1 for row in per_instance
+        "top_score_tie_instance_rate": (
+            mean(row["top_score_tie_count"] > 1 for row in per_instance)
+            if per_instance
+            else None
         ),
         "pairwise_ranking_accuracy_micro": (
             pairwise_correct / pairwise_pairs if pairwise_pairs else None
@@ -237,11 +237,53 @@ def read_jsonl(paths: list[Path]) -> Iterable[dict[str, Any]]:
                 yield item
 
 
+def read_input_ids(path: Path) -> set[str]:
+    """Read IDs from the corresponding scorer input, whether JSON or JSONL."""
+    with path.open("r", encoding="utf-8") as file:
+        first = next((line.lstrip() for line in file if line.strip()), "")
+        if first.startswith("["):
+            file.seek(0)
+            records = json.load(file)
+        else:
+            records = read_jsonl([path])
+        ids = set()
+        for record in records:
+            if not isinstance(record, dict):
+                raise ValueError(f"{path}: record must be an object")
+            instance_id = _get_instance_id(record)
+            if instance_id in ids:
+                raise ValueError(f"{path}: duplicate input instance_id {instance_id!r}")
+            ids.add(instance_id)
+    return ids
+
+
+def include_unscored(
+    scored_paths: list[Path], candidate_paths: list[Path]
+) -> Iterable[dict[str, Any]]:
+    for scored_path, candidate_path in zip(scored_paths, candidate_paths, strict=True):
+        pending = read_input_ids(candidate_path)
+        for item in read_jsonl([scored_path]):
+            instance_id = _get_instance_id(item)
+            if instance_id not in pending:
+                raise ValueError(
+                    f"{scored_path}: unexpected or duplicate instance_id {instance_id!r}"
+                    f" for candidate input {candidate_path}"
+                )
+            pending.remove(instance_id)
+            yield item
+        for instance_id in sorted(pending):
+            yield {"instance_id": instance_id}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Audit simulated-reward ranking against real candidate outcomes."
     )
     parser.add_argument("inputs", nargs="+", type=Path, help="Candidate result JSONL files")
+    parser.add_argument(
+        "--candidate-input", action="append", type=Path,
+        help="Original scorer input; repeat once per result file, in the same order",
+    )
     parser.add_argument("--output-json", type=Path, help="Optional summary output path")
     parser.add_argument(
         "--bootstrap-samples", type=int, default=2000, help="Task bootstrap replicates"
@@ -249,8 +291,14 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=2026, help="Bootstrap random seed")
     args = parser.parse_args()
 
+    if args.candidate_input is not None:
+        if len(args.candidate_input) != len(args.inputs):
+            parser.error("pass one --candidate-input per result file")
+        records = include_unscored(args.inputs, args.candidate_input)
+    else:
+        records = read_jsonl(args.inputs)
     summary = analyze_records(
-        read_jsonl(args.inputs),
+        records,
         bootstrap_samples=args.bootstrap_samples,
         seed=args.seed,
     )

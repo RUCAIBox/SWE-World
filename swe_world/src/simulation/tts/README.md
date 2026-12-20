@@ -88,6 +88,22 @@ Each scored candidate must include an `instance_id` and a binary
 `simulated_reward_avg` are counted as unscored and excluded from ranking.
 Missing or non-binary real labels are errors, not failures.
 
+The reward runner can omit candidates that produce no usable votes. To audit
+coverage against the original pool, pass `--candidate-input` once for each
+scored result file, in the same order. These inputs may be JSON arrays or
+JSONL. Each input and result file must have at most one record per instance:
+
+```bash
+python analyze_tts_ranking.py run1_scored.jsonl run2_scored.jsonl \
+  --candidate-input run1_contexts.json --candidate-input run2_contexts.json
+```
+
+The report includes candidate and task score coverage, and a separate
+`top_score_expected_success_rate_all_instances` metric that counts entirely
+unscored tasks as unresolved. The other ranking rates still describe only
+scored candidates and are undefined if no candidate was scored. Without
+the input files, the audit cannot detect records the scorer omitted.
+
 The report includes the tie-averaged top-score success rate, the expected
 random-candidate baseline, the candidate-pool oracle ceiling, regret, and
 within-instance pairwise ranking accuracy. The oracle is computed over scored
